@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Singing Trainer — fixed</title>
+<style>
+  :root{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial;margin:0}
+  body{display:flex;flex-direction:column;gap:12px;padding:18px;background:#0f1724;color:#e6eef8}
+  header{display:flex;align-items:center;gap:12px}
+  h1{margin:0;font-size:18px}
+  .controls{display:flex;gap:8px;flex-wrap:wrap}
+  button,input[type=file]{padding:8px;border-radius:8px;border:none;background:#1f2937;color:#e6eef8;cursor:pointer}
+  .panel{display:grid;grid-template-columns:1fr 320px;gap:12px;align-items:start}
+  .canvas-wrap{background:#071028;border-radius:8px;padding:8px}
+  canvas{width:100%;height:220px;display:block;background:#071028;border-radius:6px}
+  .side{background:#071028;padding:12px;border-radius:8px;height:100%}
+  .note-box{font-size:28px;font-weight:700;text-align:center;padding:8px;border-radius:8px;background:#0b1220;margin-bottom:8px}
+  .small{font-size:13px;color:#9fb0d4}
+  .timeline{height:120px;overflow:auto;background:#041022;padding:8px;border-radius:8px}
+  .info{display:flex;flex-direction:column;gap:6px}
+  .meter{height:10px;background:#0b1220;border-radius:6px;overflow:hidden}
+  .meter > i{display:block;height:100%;background:linear-gradient(90deg,#34d399,#60a5fa);width:0%}
+  .note-grid{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  .note-pill{padding:6px 8px;border-radius:999px;background:#0b1220}
+  .footer{margin-top:8px;font-size:13px;color:#9fb0d4}
+  .progress{height:10px;background:#052036;border-radius:6px;overflow:hidden;margin-top:8px}
+  .progress > i{display:block;height:100%;width:0%;background:#60a5fa}
+  .log{font-family:monospace;font-size:12px;color:#9fb0d4;max-height:120px;overflow:auto;margin-top:8px;padding:8px;background:#031421;border-radius:6px}
+</style>
+</head>
+<body>
+  <header>
+    <h1>Singing Trainer — fixed</h1>
+    <div class="controls" style="margin-left:auto">
+      <input id="fileInput" type="file" accept="audio/*">
+      <button id="analyzeBtn" disabled>Analyze Upload</button>
+      <button id="startMicBtn">Start Mic</button>
+      <button id="stopMicBtn" disabled>Stop Mic</button>
+    </div>
+  </header>
+
+  <div class="panel">
+    <div>
+      <div class="canvas-wrap">
+        <canvas id="waveCanvas"></canvas>
+      </div>
+
+      <div style="display:flex;gap:10px;margin-top:8px;">
+        <div style="flex:1">
+          <div class="timeline" id="timeline"></div>
+          <div class="progress"><i id="analyzeProgress"></i></div>
+          <div class="log" id="logBox">Ready.</div>
+        </div>
+        <div style="width:220px">
+          <div class="side">
+            <div class="note-box" id="liveNote">—</div>
+            <div class="small">Frequency: <span id="freq">—</span> Hz</div>
+            <div class="small">Nearest note: <span id="nearestNote">—</span></div>
+            <div class="small">Cents off: <span id="centsOff">—</span></div>
+            <div style="margin-top:8px" class="small">Match meter</div>
+            <div class="meter" style="margin-top:6px"><i id="meterBar"></i></div>
+            <div class="note-grid" id="noteGrid"></div>
+            <div class="footer">
+              Tip: analyze the track, then press Start Mic and try to match the notes you see on the timeline.
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="side">
+        <h3 style="margin-top:0">Upload tracking</h3>
+        <div class="small">File: <span id="fileName">none</span></div>
+        <div style="margin-top:8px">
+          <button id="playUploadBtn" disabled>Play Upload</button>
+          <button id="pauseUploadBtn" disabled>Pause</button>
+        </div>
+
+        <h4 style="margin-top:12px;margin-bottom:6px">Detected notes (click to jump)</h4>
+        <div id="detectedList" style="max-height:320px;overflow:auto"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+/* ----------------- Utilities ----------------- */
+function log(msg){
+  const b = document.getElementById('logBox');
+  const t = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  b.textContent = t + "\n" + b.textContent;
+  console.log(t);
+}
+function freqToNote(freq){
+  if(!freq || freq<=0) return null;
+  const A4 = 440;
+  const semitones = 12 * Math.log2(freq / A4);
+  const noteIndex = Math.round(semitones) + 69; // MIDI number
+  const cents = Math.round((semitones - Math.round(semitones)) * 100);
+  const noteName = midiToNoteName(noteIndex);
+  return {midi: noteIndex, note: noteName, cents};
+}
+function midiToNoteName(n){
+  const names = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+  const octave = Math.floor(n/12) - 1;
+  const name = names[(n%12+12)%12];
+  return name + octave;
+}
+
+/* ----------------- Autocorrelation (same as before) ----------------- */
+function autoCorrelate(buf, sampleRate) {
+  // make sure we have a regular array (Float32Array supports .slice)
+  const size = buf.length;
+  let rms = 0;
+  for (let i=0;i<size;i++){ const val = buf[i]; rms += val*val; }
+  rms = Math.sqrt(rms/size);
+  if (rms < 0.01) return -1;
+  let r = new Array(size).fill(0);
+  for (let lag = 0; lag < size; lag++) {
+    let sum = 0;
+    for (let i = 0; i < size - lag; i++) {
+      sum += buf[i] * buf[i+lag];
+    }
+    r[lag] = sum;
+  }
+  let d = 0;
+  while (d < size && r[d] > r[d+1]) d++;
+  let maxval = -1, maxpos = -1;
+  for (let i = d; i < size; i++) {
+    if (r[i] > maxval) { maxval = r[i]; maxpos = i; }
+  }
+  let T0 = maxpos;
+  if (T0 <= 0) return -1;
+  // parabolic interpolation
+  let x1 = r[T0-1], x2 = r[T0], x3 = r[T0+1];
+  let a = (x1 + x3 - 2*x2)/2;
+  let b = (x3 - x1)/2;
+  if (a) T0 = T0 - b/(2*a);
+  return sampleRate / T0;
+}
+
+/* ----------------- UI elements ----------------- */
+const fileInput = document.getElementById('fileInput');
+const analyzeBtn = document.getElementById('analyzeBtn');
+const startMicBtn = document.getElementById('startMicBtn');
+const stopMicBtn = document.getElementById('stopMicBtn');
+const waveCanvas = document.getElementById('waveCanvas');
+const liveNote = document.getElementById('liveNote');
+const freqSpan = document.getElementById('freq');
+const nearestNote = document.getElementById('nearestNote');
+const centsOff = document.getElementById('centsOff');
+const meterBar = document.getElementById('meterBar');
+const timeline = document.getElementById('timeline');
+const fileNameSpan = document.getElementById('fileName');
+const detectedList = document.getElementById('detectedList');
+const playUploadBtn = document.getElementById('playUploadBtn');
+const pauseUploadBtn = document.getElementById('pauseUploadBtn');
+const analyzeProgressBar = document.getElementById('analyzeProgress');
+
+let audioContext = null;
+let uploadBuffer = null;
+let uploadSource = null;
+let analysisResults = null;
+let micStream = null;
+let micProcessor = null;
+
+/* ---------- Robust decodeAudioData helper ---------- */
+function decodeAudioDataSafe(context, arrayBuffer){
+  return new Promise((resolve, reject) => {
+    // try modern promise-based
+    try {
+      const p = context.decodeAudioData(arrayBuffer);
+      if (p && typeof p.then === 'function') {
+        p.then(resolve).catch(err => {
+          // fallback to callback style
+          try {
+            context.decodeAudioData(arrayBuffer, resolve, reject);
+          } catch(e){
+            reject(e);
+          }
+        });
+      } else {
+        // some older browsers require callbacks directly
+        context.decodeAudioData(arrayBuffer, resolve, reject);
+      }
+    } catch (err) {
+      // try callback style if exception thrown
+      try {
+        context.decodeAudioData(arrayBuffer, resolve, reject);
+      } catch(e){
+        reject(e);
+      }
+    }
+  });
+}
+
+/* ---------- Drawing ---------- */
+function drawWaveformAndPitches(pitches, sampleRate) {
+  const canvas = waveCanvas;
+  const ctx = canvas.getContext('2d');
+  canvas.width = canvas.clientWidth * devicePixelRatio;
+  canvas.height = canvas.clientHeight * devicePixelRatio;
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.scale(devicePixelRatio, devicePixelRatio);
+  ctx.clearRect(0,0,canvas.clientWidth,canvas.clientHeight);
+
+  ctx.fillStyle = '#071028';
+  ctx.fillRect(0,0,canvas.clientWidth,canvas.clientHeight);
+
+  if (!uploadBuffer) return;
+  const raw = uploadBuffer.getChannelData(0);
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  ctx.strokeStyle = '#234e7a';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  const step = Math.max(1, Math.floor(raw.length / W));
+  for (let x=0; x<W; x++){
+    let start = x*step;
+    let end = Math.min(raw.length, start + step);
+    let min = 1, max = -1;
+    for (let i=start;i<end;i++){ let v = raw[i]; if (v<min) min=v; if (v>max) max=v; }
+    const y1 = H/2 + min*H/2;
+    const y2 = H/2 + max*H/2;
+    ctx.moveTo(x, y1); ctx.lineTo(x, y2);
+  }
+  ctx.stroke();
+
+  if (pitches && pitches.length){
+    ctx.beginPath();
+    for (let i=0;i<pitches.length;i++){
+      let t = pitches[i].time;
+      let freq = pitches[i].freq;
+      let x = (t / (uploadBuffer.duration)) * W;
+      let y;
+      if (!freq || freq<=0) y = H; else {
+        let logMin = Math.log2(80);
+        let logMax = Math.log2(1200);
+        let lf = Math.log2(freq);
+        let norm = (lf - logMin) / (logMax - logMin);
+        y = H - norm * H;
+      }
+      if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.strokeStyle = '#7dddff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffd780';
+    ctx.font = '11px system-ui';
+    for (let p of pitches){
+      if (!p.freq || p.freq<0) continue;
+      let x = (p.time / (uploadBuffer.duration)) * W;
+      let pos = freqToNote(p.freq);
+      if (!pos) continue;
+      ctx.fillText(pos.note, x+2, 14);
+    }
+  }
+}
+
+/* ---------- Analyze the buffer in chunks (non-blocking) ---------- */
+async function analyzeBufferChunked(buf){
+  log("Starting analysis...");
+  const sampleRate = buf.sampleRate;
+  const channelData = buf.getChannelData(0);
+  const frameSize = 2048;
+  const hop = 512;
+  const totalFrames = Math.max(0, Math.floor((channelData.length - frameSize) / hop));
+  const pitches = [];
+  const chunkFrames = 400; // process 400 frames per tick then yield
+  for (let startFrame=0; startFrame<=totalFrames; startFrame += chunkFrames){
+    const endFrame = Math.min(totalFrames, startFrame + chunkFrames);
+    for (let f = startFrame; f <= endFrame; f++){
+      const i = f * hop;
+      const frame = channelData.slice(i, i+frameSize);
+      const freq = autoCorrelate(frame, sampleRate);
+      const time = i / sampleRate;
+      if (freq && freq>0) pitches.push({time, freq});
+    }
+    // update progress UI
+    const progress = Math.min(1, (endFrame / totalFrames));
+    analyzeProgressBar.style.width = (progress*100) + '%';
+    // yield to UI thread
+    await new Promise(r => setTimeout(r, 0));
+  }
+  // smoothing
+  for (let i=1;i<pitches.length;i++){
+    if (Math.abs(Math.log2(pitches[i].freq/pitches[i-1].freq))>0.5) pitches[i].freq = pitches[i-1].freq;
+  }
+  analyzeProgressBar.style.width = '100%';
+  log("Analysis finished. " + pitches.length + " pitch points found.");
+  return pitches;
+}
+
+/* ---------- Event handlers ---------- */
+fileInput.addEventListener('change', async (e)=>{
+  const f = e.target.files[0];
+  if (!f) return;
+  fileNameSpan.textContent = f.name;
+  log(`Selected file: ${f.name} (${Math.round(f.size/1024)} KB)`);
+  if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+  try {
+    const arrayBuffer = await f.arrayBuffer();
+    uploadBuffer = await decodeAudioDataSafe(audioContext, arrayBuffer);
+    if (!uploadBuffer || !uploadBuffer.getChannelData) throw new Error("Decoded buffer invalid");
+    document.getElementById('fileName').textContent = `${f.name} (${uploadBuffer.duration.toFixed(1)}s)`;
+    analyzeBtn.disabled = false;
+    playUploadBtn.disabled = false;
+    log("Decoded audio successfully. Sample rate: " + uploadBuffer.sampleRate);
+    drawWaveformAndPitches([], uploadBuffer.sampleRate);
+  } catch (err) {
+    log("Error decoding file: " + (err && err.message ? err.message : String(err)));
+    alert("Could not decode the audio file. Try another file or ensure the file is not corrupted.");
+    analyzeBtn.disabled = true;
+    playUploadBtn.disabled = true;
+  }
+});
+
+analyzeBtn.addEventListener('click', async ()=>{
+  if (!uploadBuffer) return alert('Please choose a file first.');
+  analyzeBtn.disabled = true;
+  analyzeBtn.textContent = 'Analyzing...';
+  analyzeProgressBar.style.width = '0%';
+  try {
+    analysisResults = await analyzeBufferChunked(uploadBuffer);
+    // populate timeline and detected list
+    timeline.innerHTML = '';
+    detectedList.innerHTML = '';
+    if (!analysisResults.length) {
+      log("No pitch detected. The track might be silent or too noisy/complex (polyphonic).");
+      alert("No pitch points detected. Try a different file or isolate vocals first.");
+    }
+    for (let p of analysisResults){
+      const note = freqToNote(p.freq);
+      const el = document.createElement('div');
+      el.style.padding='6px';
+      el.style.borderBottom='1px solid #0b1220';
+      el.innerHTML = `<strong>${note ? note.note : '—'}</strong> — ${p.freq? p.freq.toFixed(1):'—'} Hz <span style="color:#9fb0d4">(${p.time.toFixed(2)}s)</span>`;
+      el.style.cursor='pointer';
+      el.onclick = ()=> {
+        if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        if (uploadSource) { try{ uploadSource.stop(); }catch(e){} uploadSource=null; }
+        uploadSource = audioContext.createBufferSource();
+        uploadSource.buffer = uploadBuffer;
+        const start = Math.max(0, p.time - 0.5);
+        const dur = Math.min(5, uploadBuffer.duration - start);
+        uploadSource.connect(audioContext.destination);
+        uploadSource.start(0, start, dur);
+      }
+      detectedList.appendChild(el);
+
+      const marker = document.createElement('div');
+      marker.style.display='inline-block';
+      marker.style.width = '4px';
+      marker.style.height = '40px';
+      marker.style.background = '#2b6b88';
+      marker.style.marginRight = '2px';
+      marker.title = `${note ? note.note : '—'} @ ${p.time.toFixed(2)}s`;
+      marker.onclick = () => { el.click(); };
+      timeline.appendChild(marker);
+    }
+    drawWaveformAndPitches(analysisResults, uploadBuffer.sampleRate);
+  } catch (err) {
+    log("Analysis error: " + (err && err.message ? err.message : String(err)));
+    alert("Analysis failed — check console and log for details.");
+  } finally {
+    analyzeBtn.textContent = 'Analyze Upload';
+    analyzeBtn.disabled = false;
+    analyzeProgressBar.style.width = '0%';
+  }
+});
+
+/* Play/pause upload */
+playUploadBtn.addEventListener('click', async ()=>{
+  if (!uploadBuffer) return;
+  try {
+    if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    // resume if suspended due to autoplay policies
+    if (audioContext.state === 'suspended') await audioContext.resume();
+    if (uploadSource) { try{ uploadSource.stop(); }catch(e){} uploadSource=null; }
+    uploadSource = audioContext.createBufferSource();
+    uploadSource.buffer = uploadBuffer;
+    uploadSource.connect(audioContext.destination);
+    uploadSource.start();
+    playUploadBtn.disabled = true;
+    pauseUploadBtn.disabled = false;
+  } catch (err) {
+    log("Playback error: " + err.message);
+    alert("Playback failed: " + err.message);
+  }
+});
+pauseUploadBtn.addEventListener('click', ()=>{
+  if (uploadSource) { try{ uploadSource.stop(); }catch(e){} uploadSource=null; }
+  playUploadBtn.disabled = false;
+  pauseUploadBtn.disabled = true;
+});
+
+/* Live mic detection */
+startMicBtn.addEventListener('click', async ()=>{
+  startMicBtn.disabled = true;
+  stopMicBtn.disabled = false;
+  try {
+    if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioContext.state === 'suspended') {
+      await audioContext.resume().catch(()=>{});
+    }
+    micStream = await navigator.mediaDevices.getUserMedia({audio:true});
+    const src = audioContext.createMediaStreamSource(micStream);
+    const processor = audioContext.createScriptProcessor(2048, 1, 1);
+    processor.onaudioprocess = (ev) => {
+      const inBuf = ev.inputBuffer.getChannelData(0);
+      const freq = autoCorrelate(inBuf, audioContext.sampleRate);
+      updateLiveDisplay(freq);
+    };
+    src.connect(processor);
+    // connect processor to destination at very low gain so some browsers keep it alive.
+    try {
+      const gain = audioContext.createGain();
+      gain.gain.value = 0;
+      processor.connect(gain);
+      gain.connect(audioContext.destination);
+    } catch(e) {
+      // fallback (some browsers don't allow routing)
+      processor.connect(audioContext.destination);
+    }
+    micProcessor = processor;
+    log("Mic started.");
+  } catch (err) {
+    log("Could not start mic: " + (err && err.message ? err.message : String(err)));
+    alert("Microphone access denied or unavailable. Allow microphone permission and try again.");
+    startMicBtn.disabled = false;
+    stopMicBtn.disabled = true;
+  }
+});
+
+/* stop mic */
+stopMicBtn.addEventListener('click', ()=>{
+  if (micProcessor) { try{ micProcessor.disconnect(); }catch(e){} micProcessor=null; }
+  if (micStream) {
+    micStream.getTracks().forEach(t=>t.stop());
+    micStream=null;
+  }
+  startMicBtn.disabled = false;
+  stopMicBtn.disabled = true;
+  liveNote.textContent = '—';
+  freqSpan.textContent = '—';
+  nearestNote.textContent = '—';
+  centsOff.textContent = '—';
+  meterBar.style.width = '0%';
+  log("Mic stopped.");
+});
+
+/* update live UI */
+function updateLiveDisplay(freq){
+  if (!freq || freq<=0){
+    liveNote.textContent = '—';
+    freqSpan.textContent = '—';
+    nearestNote.textContent = '—';
+    centsOff.textContent = '—';
+    meterBar.style.width = '0%';
+    return;
+  }
+  freqSpan.textContent = freq.toFixed(1);
+  const n = freqToNote(freq);
+  if (n){
+    liveNote.textContent = n.note;
+    nearestNote.textContent = n.note;
+    centsOff.textContent = n.cents>0? '+'+n.cents : n.cents;
+    const match = Math.max(0, 100 - Math.min(100, Math.abs(n.cents)*2));
+    meterBar.style.width = match + '%';
+  }
+}
+
+/* populate top note grid for reference */
+(function createNoteGrid(){
+  const grid = document.getElementById('noteGrid');
+  const names = ['C3','D3','E3','F3','G3','A3','B3','C4','D4','E4','F4','G4','A4'];
+  names.forEach(n=>{
+    const pill = document.createElement('div');
+    pill.className='note-pill';
+    pill.textContent = n;
+    grid.appendChild(pill);
+  });
+})();
+
+window.addEventListener('resize', ()=> {
+  drawWaveformAndPitches(analysisResults || [], uploadBuffer ? uploadBuffer.sampleRate : 44100);
+});
+</script>
+</body>
+</html>
